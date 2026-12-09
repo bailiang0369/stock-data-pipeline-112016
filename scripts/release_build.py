@@ -24,7 +24,10 @@ def api(path, method="GET", data=None, upload=None):
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         resp = urllib.request.urlopen(req)
-        return json.loads(resp.read())
+        raw = resp.read()
+        if not raw:
+            return None  # 204 No Content
+        return json.loads(raw)
     except urllib.error.HTTPError as e:
         print(f"  HTTP {e.code} on {path[:60]}")
         try: print(f"  {e.read().decode()[:200]}")
