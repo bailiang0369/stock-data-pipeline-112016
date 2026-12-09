@@ -20,7 +20,7 @@ name: Stock Data Pipeline
         required: false
         default: 'off'
       tick_days:
-        description: '取最近 N 天分笔 (ticks=auto 时有效)'
+        description: '取最近 N 天分笔'
         required: false
         default: '30'
       workers:
@@ -28,11 +28,11 @@ name: Stock Data Pipeline
         required: false
         default: '4'
       limit:
-        description: '只跑前 N 只股票 (0=全量)'
+        description: '只跑前 N 只 (0=全量)'
         required: false
         default: '0'
       update:
-        description: '每日增量模式 true/false'
+        description: '每日增量 true/false'
         required: false
         default: 'false'
   schedule:
@@ -57,9 +57,7 @@ jobs:
         shell: bash
         run: |
           python --version
-          pip install pytdxdata pandas pyarrow \
-            --index-url https://pypi.org/simple/ -q
-          echo "Dependencies OK."
+          pip install pytdxdata pandas pyarrow --index-url https://pypi.org/simple/ -q
 
       - name: Run download
         shell: bash
@@ -69,45 +67,35 @@ jobs:
           START="${{ github.event.inputs.start_date }}"
           END="${{ github.event.inputs.end_date }}"
           TICKS="${{ github.event.inputs.ticks }}"
-          TICKS=$(echo "$TICKS" | sed "s/none/off/")
+          TICKS=$(echo "$TICKS" | sed 's/none/off/')
           TICK_DAYS="${{ github.event.inputs.tick_days }}"
           WORKERS="${{ github.event.inputs.workers }}"
           LIMIT="${{ github.event.inputs.limit }}"
           UPDATE="${{ github.event.inputs.update }}"
 
-          echo "=== Configuration ==="
-          echo "  codes=$CODES  start=$START  end=$END"
-          echo "  ticks=$TICKS  tick_days=$TICK_DAYS  workers=$WORKERS"
-          echo "  limit=$LIMIT  update=$UPDATE"
-
           if [ "$UPDATE" = "true" ]; then
-            echo "MODE=update"
-            python scripts/stock_daily_store.py \
-              --universe all --update \
-              --workers $WORKERS --tick-days $TICK_DAYS \
-              --outdir data 2>&1 | tee run.log
+            python scripts/stock_daily_store.py --universe all --update \
+              --workers $WORKERS --tick-days $TICK_DAYS --outdir data 2>&1 | tee run.log
           else
-            if [ -n "$CODES" ]; then
-              CODE_ARG="--codes $CODES"
-            else
-              CODE_ARG="--universe all"
-            fi
-            EXTRA=""
-            [ "$LIMIT" != "0" ] && EXTRA="--limit $LIMIT"
-            echo "MODE=full $CODE_ARG --start $START --end $END --workers $WORKERS --ticks $TICKS $EXTRA"
-            python scripts/stock_daily_store.py \
-              $CODE_ARG --start $START --end $END \
-              --workers $WORKERS --ticks $TICKS \
-              --tick-days $TICK_DAYS --outdir data \
-              $EXTRA 2>&1 | tee run.log
+            if [ -n "$CODES" ]; then CODE_ARG="--codes $CODES"; else CODE_ARG="--universe all"; fi
+            [ "$LIMIT" != "0" ] && EXTRA="--limit $LIMIT" || EXTRA=""
+            python scripts/stock_daily_store.py $CODE_ARG --start $START --end $END \
+              --workers $WORKERS --ticks $TICKS --tick-days $TICK_DAYS \
+              --outdir data $EXTRA 2>&1 | tee run.log
           fi
 
-      - name: Build summary + merge parquet
+      - name: Merge + Summary + Create Release
         if: always()
         shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          import glob, pandas as pd, os, json, time, zipfile, shutil
+          import os, sys, json, glob, time, zipfile, shutil
+          import pandas as pd
+          import urllib.request, urllib.error
 
+          # ---- 1. 构建 summary ----
           files = sorted(glob.glob("data/*.parquet"))
           rows = []
           for p in files:
@@ -115,142 +103,133 @@ jobs:
               df = pd.read_parquet(p)
               sym = os.path.basename(p).replace(".parquet","")
               last = df.iloc[-1]
-              rows.append({
-                "symbol": sym, "rows": len(df),
+              rows.append({"symbol": sym, "rows": len(df),
                 "start": str(df["date"].min()), "end": str(df["date"].max()),
-                "latest_close": float(last["close"]),
-                "latest_vol": float(last["vol"]),
-              })
+                "latest_close": float(last["close"]), "latest_vol": float(last["vol"])})
             except Exception as e:
               rows.append({"symbol": os.path.basename(p), "error": str(e)})
 
           s = pd.DataFrame(rows)
           s.to_csv("summary.csv", index=False)
           print(s.to_string(index=False))
-
           n_files = len(files)
           total_rows = int(s["rows"].sum()) if "rows" in s.columns else 0
-          print(f"\n✅ {n_files} 只股票, {total_rows} 行")
+          print(f"\n{'='*50}")
+          print(f"✅ {n_files} 只股票, {total_rows} 行")
+          print(f"{'='*50}")
+
+          # ---- 2. 合并 parquet + zip ----
+          today = time.strftime("%Y%m%d")
+          zip_path = "stock_data_all.zip"
 
           if files:
-              import pyarrow as pa
-              dfs = []
-              for p in files:
-                  df = pd.read_parquet(p)
-                  df.insert(0, "symbol", os.path.basename(p).replace(".parquet",""))
-                  dfs.append(df)
+            dfs = []
+            for p in files:
+              df = pd.read_parquet(p)
+              df.insert(0, "symbol", os.path.basename(p).replace(".parquet",""))
+              dfs.append(df)
 
-              merged = pd.concat(dfs, ignore_index=True)
-              merged_path = "stock_data_all.parquet"
-              merged.to_parquet(merged_path, index=False, compression="zstd")
-              merged_mb = os.path.getsize(merged_path) / 1024 / 1024
-              print(f"✅ 合并: {merged_path} ({merged_mb:.1f} MB)")
+            merged = pd.concat(dfs, ignore_index=True)
+            merged_path = "merged.parquet"
+            merged.to_parquet(merged_path, index=False, compression="zstd")
+            merged_mb = os.path.getsize(merged_path) / 1024 / 1024
+            print(f"✅ merged.parquet: {merged_mb:.1f} MB")
 
-              os.makedirs("data_raw", exist_ok=True)
-              shutil.move(merged_path, "data_raw/stock_data_all.parquet")
-              with zipfile.ZipFile("stock_data_all.zip", "w", zipfile.ZIP_DEFLATED) as zf:
-                  zf.write("data_raw/stock_data_all.parquet", "stock_data_all.parquet")
-                  zf.write("summary.csv")
-                  if os.path.exists("run.log"):
-                      zf.write("run.log")
-              zip_mb = os.path.getsize("stock_data_all.zip") / 1024 / 1024
-              print(f"✅ Zip: stock_data_all.zip ({zip_mb:.1f} MB)")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+              zf.write(merged_path, "stock_data_all.parquet")
+              zf.write("summary.csv")
+              if os.path.exists("run.log"): zf.write("run.log")
+            zip_mb = os.path.getsize(zip_path) / 1024 / 1024
+            print(f"✅ stock_data_all.zip: {zip_mb:.1f} MB")
           else:
-              print("⚠️ 没 parquet 文件")
+            print("⚠️ 没 parquet 文件")
+            open(zip_path, "w").close()
 
-          print(f"n_files={n_files}")
-          print(f"total_rows={total_rows}")
+          # ---- 3. GitHub Release via API ----
+          token = os.environ.get("GH_TOKEN", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          tag = f"v{today}"
 
-      - name: Create + Upload GitHub Release
-        if: always()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          set -e
-          TODAY=$(date +%Y%m%d)
-          TAG="v${TODAY}"
-          ASSET="stock_data_all.zip"
-          N_FILES=$(tail -n +2 summary.csv 2>/dev/null | wc -l || echo 0)
-          N_FILES=$(echo "$N_FILES" | tr -d ' ')
+          def api(path, method="GET", data=None, is_upload=False, upload_path=None):
+            url = f"https://api.github.com/repos/{repo}{path}"
+            body = json.dumps(data).encode() if data else None
+            headers = {"Authorization": f"Bearer {token}",
+                       "Accept": "application/vnd.github+json"}
+            if is_upload:
+              url = upload_path + f"?name={os.path.basename(upload_path)}"
+              headers["Content-Type"] = "application/zip"
+              body = open(upload_path, "rb").read()
+            elif data:
+              headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            try:
+              resp = urllib.request.urlopen(req)
+              return json.loads(resp.read()) if not is_upload else json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+              try: err = e.read().decode()
+              except: err = ""
+              print(f"❌ API {method} {path} → HTTP {e.code}: {err[:200]}")
+              return None
 
-          echo "=== GitHub Release ==="
-          echo "  tag=$TAG  repo=$GITHUB_REPOSITORY  assets=$ASSET  size=$(wc -c < $ASSET 2>/dev/null || echo 0)"
+          print(f"\n=== GitHub Release {tag} ===")
 
-          # 删除旧 release (如果存在)
-          OLD=$(curl -s -o /dev/null -w "%{http_code}" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-            -H "Authorization: Bearer $GH_TOKEN")
-          if [ "$OLD" = "200" ]; then
-            echo "  release $TAG exists → delete old"
-            OLD_ID=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | \
-              python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
-            curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$OLD_ID/assets" > /dev/null || true
-            curl -s -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$OLD_ID" > /dev/null || true
-            sleep 2
-          fi
+          # 删旧 release (如果存在)
+          old = api(f"/releases/tags/{tag}")
+          if old:
+            print(f"  release {tag} exists → delete old")
+            for a in old.get("assets", []):
+              api(f"/releases/assets/{a['id']}", "DELETE")
+            api(f"/releases/{old['id']}", "DELETE")
+            time.sleep(2)
 
           # 创建新 release
-          BODY="$(python3 -c "
-body = '''## A股日K数据 ${TODAY}
+          body_text = f"""## A股日K数据 {today}
 
-- **股票数量**: ${N_FILES} 只 (沪深主板 + 创业板 + 科创板)
+- **股票数量**: {n_files} 只 (沪深主板 + 创业板 + 科创板)
 - **数据源**: 通达信 MAC 通道 (pytdxdata)
 - **文件格式**: Parquet (zstd 压缩)
-- **读取**: \`pd.read_parquet('stock_data_all.parquet')\`
+- **字段**: symbol, date, open, high, low, close, vol, amount, inner_vol, outer_vol, neutral_vol
+- **读取方式**: `pd.read_parquet('stock_data_all.parquet')`
 
-### 字段说明
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| symbol | str | sh600519 / sz000001 |
-| date | str | YYYY-MM-DD |
-| open/high/low/close | float | 价格(元) |
-| vol | float | 成交量(手) |
-| amount | float | 成交额(元) |
-| inner/outer/neutral_vol | int | 内盘/外盘/中性量 |
+字段说明:
+- symbol: sh600519 / sz000001 格式
+- date: YYYY-MM-DD
+- open/high/low/close: 价格(元), 默认不复权
+- vol: 成交量(手)
+- amount: 成交额(元)
+- inner/outer/neutral_vol: 内盘/外盘/中性量 (分笔聚合, 可能 NaN)
 
-⚠️ inner/outer/neutral 可能 NaN (未取分笔)
-'''
-import json
-print(json.dumps(body))
-")"
+⚠️ 北交所已跳过 (--with-bj 可强制包含)
+⚠️ 定时更新: 工作日 18:05 北京时间自动增量
+"""
 
-          RELEASE_JSON=$(curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases" \
-            -d "{\"tag_name\":\"$TAG\",\"name\":\"A股日K数据 $TODAY\",\"body\":$BODY,\"draft\":false,\"prerelease\":false}")
+          release = api("/releases", "POST", {
+            "tag_name": tag, "name": f"A股日K数据 {today}",
+            "body": body_text, "draft": False, "prerelease": False
+          })
 
-          UPLOAD_URL=$(echo "$RELEASE_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); url=d.get('upload_url',''); print(url.split('{')[0])")
+          if not release:
+            print("❌ 创建 release 失败")
+            sys.exit(1)
 
-          echo "✅ Release created: tag=$TAG upload_url=$UPLOAD_URL"
+          upload_url = release["upload_url"].split("{")[0]
+          print(f"✅ Release created: id={release['id']} tag={tag}")
 
           # 上传 zip
-          if [ -f "$ASSET" ]; then
-            echo "  uploading $ASSET ($(wc -c < $ASSET) bytes)..."
-            curl -sL -X POST -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Content-Type: application/zip" \
-              "$UPLOAD_URL?name=$ASSET" \
-              --data-binary @"$ASSET" > /tmp/upload.json
+          if os.path.exists(zip_path) and os.path.getsize(zip_path) > 0:
+            print(f"  uploading {zip_path} ({os.path.getsize(zip_path)} bytes)...")
+            asset = api("", "POST", is_upload=True, upload_path=zip_path)
+            if asset and "browser_download_url" in asset:
+              print(f"\n🎉🎉🎉 RELEASE PUBLISHED!")
+              print(f"  🏷️  Tag: {tag}")
+              print(f"  📦 Download (公开访问, 无需登录): {asset['browser_download_url']}")
+              print(f"  🎯 Release Page: https://github.com/{repo}/releases/tag/{tag}")
+            else:
+              print(f"❌ Upload failed: {asset}")
+          else:
+            print("⚠️ zip 为空, 跳过上传")
 
-            BROWSER_URL=$(python3 -c "
-import json
-d = json.load(open('/tmp/upload.json'))
-if 'browser_download_url' in d:
-    print(d['browser_download_url'])
-else:
-    print('ERROR')
-    print(d)
-    import sys; sys.exit(1)
-")
-            echo ""
-            echo "🎉🎉🎉 RELEASE PUBLISHED!"
-            echo "  🏷️  Tag: $TAG"
-            echo "  📦 Download (no login needed): $BROWSER_URL"
-            echo "  🎯 Page: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
-          else
-            echo "⚠️ $ASSET not found, skip upload"
-          fi
+          # 清理临时文件
+          for p in ["merged.parquet", zip_path]:
+            if os.path.exists(p): os.remove(p)
+          if os.path.exists("data_raw"): shutil.rmtree("data_raw")
