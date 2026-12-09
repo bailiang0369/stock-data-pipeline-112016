@@ -23,10 +23,10 @@ name: Stock Data Pipeline
         description: '取最近 N 天分笔'
         required: false
         default: '30'
-      workers:
-        description: '并发进程数 建议不超 4'
+      concurrency:
+        description: 'asyncio 全局并发数 16~24 稳定'
         required: false
-        default: '4'
+        default: '16'
       limit:
         description: '只跑前 N 只 0 等于全量'
         required: false
@@ -66,20 +66,33 @@ jobs:
           END="${{ github.event.inputs.end_date }}"
           TICKS=$(echo "${{ github.event.inputs.ticks }}" | sed 's/none/off/')
           TICK_DAYS="${{ github.event.inputs.tick_days }}"
-          WORKERS="${{ github.event.inputs.workers }}"
+          CONCURRENCY="${{ github.event.inputs.concurrency }}"
           LIMIT="${{ github.event.inputs.limit }}"
           UPDATE="${{ github.event.inputs.update }}"
 
+          echo "=== 股票池参数 ==="
+          echo "  codes=$CODES  start=$START  end=$END"
+          echo "  ticks=$TICKS  tick_days=$TICK_DAYS"
+          echo "  concurrency=$CONCURRENCY  limit=$LIMIT  update=$UPDATE"
+
+          PROGRESS_FILE="progress.txt"
           if [ "$UPDATE" = "true" ]; then
-            python scripts/stock_daily_store.py --universe all --update \
-              --workers $WORKERS --tick-days $TICK_DAYS --outdir data 2>&1 | tee run.log
+            python scripts/stock_daily_store.py --universe all --update               --concurrency $CONCURRENCY --tick-days $TICK_DAYS --outdir data               --ticks $TICKS --progress-file $PROGRESS_FILE 2>&1 | tee run.log
           else
             [ -n "$CODES" ] && CODE_ARG="--codes $CODES" || CODE_ARG="--universe all"
             [ "$LIMIT" != "0" ] && EXTRA="--limit $LIMIT" || EXTRA=""
-            python scripts/stock_daily_store.py $CODE_ARG --start $START --end $END \
-              --workers $WORKERS --ticks $TICKS --tick-days $TICK_DAYS \
-              --outdir data $EXTRA 2>&1 | tee run.log
+            python scripts/stock_daily_store.py $CODE_ARG --start $START --end $END               --concurrency $CONCURRENCY --ticks $TICKS --tick-days $TICK_DAYS               --outdir data $EXTRA --progress-file $PROGRESS_FILE 2>&1 | tee run.log
           fi
+
+      - name: Show progress
+        if: always()
+        shell: bash
+        run: |
+          echo "=== progress.txt ==="
+          cat progress.txt 2>/dev/null || echo "(no progress file)"
+          echo ""
+          echo "=== run.log tail ==="
+          tail -20 run.log 2>/dev/null || echo "(no run.log)"
 
       - name: Build storage + Release
         if: always()
