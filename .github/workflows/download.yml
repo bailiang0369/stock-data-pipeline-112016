@@ -18,11 +18,11 @@ name: Stock Data Pipeline
       ticks:
         description: '分笔策略 off / auto / all'
         required: false
-        default: 'off'
+        default: 'auto'
       tick_days:
         description: '取最近 N 天分笔'
         required: false
-        default: '30'
+        default: '250'
       concurrency:
         description: 'asyncio 全局并发数 16~24 稳定'
         required: false
