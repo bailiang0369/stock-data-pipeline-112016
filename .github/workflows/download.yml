@@ -65,7 +65,7 @@ jobs:
           CODES="${{ github.event.inputs.codes }}"
           START="${{ github.event.inputs.start_date }}"
           END="${{ github.event.inputs.end_date }}"
-          TICKS="${{ github.event.inputs.ticks }}"
+          TICKS="${{ github.event.inputs.ticks }}"; TICKS=$(echo "$TICKS" | sed "s/none/off/")
           TICK_DAYS="${{ github.event.inputs.tick_days }}"
           WORKERS="${{ github.event.inputs.workers }}"
           LIMIT="${{ github.event.inputs.limit }}"
@@ -85,10 +85,10 @@ jobs:
             fi
             EXTRA=""
             [ "$LIMIT" != "0" ] && EXTRA="--limit $LIMIT"
-            echo "MODE=full $CODE_ARG --start $START --end $END --workers $WORKERS --ticks $TICKS --tick-days $TICK_DAYS $EXTRA"
+            echo "MODE=full $CODE_ARG --start $START --end $END --workers $WORKERS --ticks $(echo $TICKS | sed "s/none/off/") --tick-days $TICK_DAYS $EXTRA"
             python scripts/stock_daily_store.py \
               $CODE_ARG --start $START --end $END \
-              --workers $WORKERS --ticks $TICKS \
+              --workers $WORKERS --ticks $(echo $TICKS | sed "s/none/off/") \
               --tick-days $TICK_DAYS --outdir data \
               $EXTRA 2>&1 | tee run.log
           fi
