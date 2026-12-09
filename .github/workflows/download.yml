@@ -83,7 +83,7 @@ jobs:
 
       - name: Build storage + Release
         if: always()
-        shell: python
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
