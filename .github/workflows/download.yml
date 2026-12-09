@@ -8,9 +8,9 @@ name: Stock Data Pipeline
         required: false
         default: ''
       start_date:
-        description: '起始日期 YYYYMMDD'
+        description: '起始日期 YYYYMMDD (19900101 = 全历史)'
         required: false
-        default: '20240101'
+        default: '19900101'
       end_date:
         description: '结束日期 YYYYMMDD'
         required: false
@@ -41,7 +41,7 @@ name: Stock Data Pipeline
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 360
     permissions:
       contents: write
     steps:
@@ -84,60 +84,130 @@ jobs:
               --outdir data $EXTRA 2>&1 | tee run.log
           fi
 
-      - name: Build + Release (Python)
+      - name: Organize + Release (Python)
         if: always()
         shell: python
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          import os, sys, json, glob, time, zipfile, shutil
+          import os, sys, json, glob, time, zipfile, shutil, io
           import pandas as pd
           import urllib.request, urllib.error
 
-          # 1. summary
-          files = sorted(glob.glob("data/*.parquet"))
+          # ---- 1. 收集所有 individual parquet ----
+          raw_files = sorted(glob.glob("data/*.parquet"))
+          n_files = len(raw_files)
+          print(f"=== 原始 parquet: {n_files} 只 ===")
+
+          # summary
           rows = []
-          for p in files:
+          dfs_by_year = {}
+          dfs_individual = {}
+
+          for p in raw_files:
             try:
               df = pd.read_parquet(p)
               sym = os.path.basename(p).replace(".parquet","")
               last = df.iloc[-1]
+              first = df.iloc[0]
               rows.append({"symbol": sym, "rows": len(df),
-                "start": str(df["date"].min()), "end": str(df["date"].max()),
+                "first_date": str(first["date"]), "last_date": str(last["date"]),
                 "latest_close": float(last["close"]), "latest_vol": float(last["vol"])})
+              dfs_individual[sym] = df
+
+              # 按年聚合
+              df["year"] = pd.to_datetime(df["date"]).dt.year
+              for yr, grp in df.groupby("year"):
+                if yr not in dfs_by_year:
+                  dfs_by_year[yr] = []
+                grp_c = grp.drop(columns=["year"])
+                grp_c.insert(0, "symbol", sym)
+                dfs_by_year[yr].append(grp_c)
             except Exception as e:
               rows.append({"symbol": os.path.basename(p), "error": str(e)})
 
           s = pd.DataFrame(rows)
           s.to_csv("summary.csv", index=False)
-          print(s.to_string(index=False))
-          n_files = len(files)
+          if "first_date" in s.columns:
+            print(s.to_string(index=False))
           total_rows = int(s["rows"].sum()) if "rows" in s.columns else 0
-          print(f"\n=== {n_files} stocks, {total_rows} rows ===")
+          print(f"\n=== {n_files} 只, {total_rows} 行, {len(dfs_by_year)} 年 ===")
 
-          # 2. merge + zip
+          # ---- 2. 写三种存储 ----
+          out_dir = "release_data"
+          shutil.rmtree(out_dir, ignore_errors=True)
+          os.makedirs(f"{out_dir}/individual", exist_ok=True)
+          os.makedirs(f"{out_dir}/by_year", exist_ok=True)
+
+          # 2a. individual/sh600519.parquet 每只独立 (原始格式, 不含 symbol 列)
+          for sym, df in dfs_individual.items():
+            df.to_parquet(f"{out_dir}/individual/{sym}.parquet", index=False, compression="zstd")
+          print(f"individual: {len(dfs_individual)} 个 parquet (每只独立, 适合回测)")
+
+          # 2b. by_year/2024.parquet 按年分区 (含 symbol 列, 适合全市场扫描)
+          year_files = []
+          for yr in sorted(dfs_by_year.keys()):
+            merged = pd.concat(dfs_by_year[yr], ignore_index=True)
+            path = f"{out_dir}/by_year/{yr}.parquet"
+            merged.to_parquet(path, index=False, compression="zstd")
+            year_files.append(path)
+          print(f"by_year: {len(year_files)} 个 parquet ({year_files[0] if year_files else ''} ... {year_files[-1] if year_files else ''})")
+
+          # 2c. merged/all.parquet 合并大表 (含 symbol 列)
+          merged_all_path = f"{out_dir}/merged_all.parquet"
+          if dfs_individual:
+            all_dfs = []
+            for sym, df in dfs_individual.items():
+              df2 = df.copy()
+              df2.insert(0, "symbol", sym)
+              all_dfs.append(df2)
+            merged_all = pd.concat(all_dfs, ignore_index=True)
+            merged_all.to_parquet(merged_all_path, index=False, compression="zstd")
+            mb = os.path.getsize(merged_all_path) / 1024 / 1024
+            print(f"merged: merged_all.parquet ({mb:.1f} MB, 适合一次性全市场读)")
+
+          # ---- 3. 打包 zip ----
           today = time.strftime("%Y%m%d")
           zip_path = "stock_data_all.zip"
-          if files:
-            dfs = []
-            for p in files:
-              df = pd.read_parquet(p)
-              df.insert(0, "symbol", os.path.basename(p).replace(".parquet",""))
-              dfs.append(df)
-            merged = pd.concat(dfs, ignore_index=True)
-            merged_path = "merged.parquet"
-            merged.to_parquet(merged_path, index=False, compression="zstd")
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-              zf.write(merged_path, "stock_data_all.parquet")
-              zf.write("summary.csv")
-              if os.path.exists("run.log"): zf.write("run.log")
-            mb = os.path.getsize(zip_path) / 1024 / 1024
-            print(f"zip created: {mb:.1f} MB")
-          else:
-            open(zip_path, "w").close()
+          if os.path.exists(zip_path): os.remove(zip_path)
 
-          # 3. GitHub Release
+          with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            # 3a. individual/ 每只独立
+            for sym, df in dfs_individual.items():
+              tmp = f"_tmp_{sym}.parquet"
+              df.to_parquet(tmp, index=False, compression="zstd")
+              zf.write(tmp, f"individual/{sym}.parquet")
+              os.remove(tmp)
+            # 3b. by_year/ 按年分区
+            for yr in sorted(dfs_by_year.keys()):
+              zf.write(f"{out_dir}/by_year/{yr}.parquet", f"by_year/{yr}.parquet")
+            # 3c. merged_all.parquet
+            if os.path.exists(merged_all_path):
+              zf.write(merged_all_path, "merged_all.parquet")
+            # 3d. 元数据
+            zf.write("summary.csv")
+            meta = {
+              "generated": today, "stocks": n_files, "rows": total_rows,
+              "years": sorted(dfs_by_year.keys()),
+              "format": {"individual": "每只独立 parquet (无 symbol 列)",
+                        "by_year": "按年分区 parquet (含 symbol 列)",
+                        "merged_all": "全市场合并 parquet (含 symbol 列)"},
+              "read_example": "import pandas as pd; df = pd.read_parquet('merged_all.parquet')",
+              "fields": ["symbol", "date", "open", "high", "low", "close", "vol", "amount", "inner_vol", "outer_vol", "neutral_vol"],
+            }
+            with open("_meta.json", "w") as f: json.dump(meta, f, indent=2)
+            zf.write("_meta.json")
+            if os.path.exists("run.log"): zf.write("run.log")
+
+          zip_mb = os.path.getsize(zip_path) / 1024 / 1024
+          print(f"\nzip: stock_data_all.zip ({zip_mb:.1f} MB, {os.path.getsize(zip_path)/1024:.0f} KB)")
+          print(f"  - individual/ {len(dfs_individual)} files (每只独立)")
+          print(f"  - by_year/ {len(dfs_by_year)} files (按年分区)")
+          print(f"  - merged_all.parquet (全市场大表)")
+          print(f"  - summary.csv + _meta.json + run.log")
+
+          # ---- 4. GitHub Release ----
           token = os.environ.get("GH_TOKEN", "")
           repo = os.environ.get("GITHUB_REPOSITORY", "")
           tag = f"v{today}"
@@ -145,8 +215,7 @@ jobs:
           def api(path, method="GET", data=None, upload=None):
             url = f"https://api.github.com/repos/{repo}{path}"
             body = json.dumps(data).encode() if data else None
-            headers = {"Authorization": f"Bearer {token}",
-                       "Accept": "application/vnd.github+json"}
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
             if upload:
               url = (upload["base"].split("{")[0]) + f"?name={upload['name']}"
               headers["Content-Type"] = "application/zip"
@@ -158,38 +227,81 @@ jobs:
               resp = urllib.request.urlopen(req)
               return json.loads(resp.read())
             except urllib.error.HTTPError as e:
-              print(f"HTTP {e.code}: {e.read().decode()[:200]}")
+              print(f"HTTP {e.code} on {path}: {e.read().decode()[:300]}")
               return None
 
           print(f"\n=== GitHub Release {tag} ===")
           old = api(f"/releases/tags/{tag}")
           if old:
-            print("old release exists, deleting...")
-            for a in old.get("assets", []):
-              api(f"/releases/assets/{a['id']}", "DELETE")
+            print("old release exists, replacing...")
+            for a in old.get("assets", []): api(f"/releases/assets/{a['id']}", "DELETE")
             api(f"/releases/{old['id']}", "DELETE")
             time.sleep(2)
 
           release = api("/releases", "POST", {
-            "tag_name": tag, "name": f"A股日K数据 {today}",
-            "body": f"## A股日K数据 {today}\n\n- {n_files} 只股票 (沪深)\n- {total_rows} 行\n- Parquet (zstd)\n- 字段: symbol,date,open,high,low,close,vol,amount,inner/outer/neutral_vol\n- 读取: pd.read_parquet('stock_data_all.parquet')\n",
+            "tag_name": tag, "name": f"A股日K数据 {today} ({n_files}只 × 全历史)",
+            "body": f"""## A股日K数据 {today}
+
+**{n_files} 只股票 × 全历史（最早上市日 → 2026-12-09）**
+{total_rows:,} 行数据
+
+### 三种存储格式
+
+| 路径 | 格式 | 用途 |
+|------|------|------|
+| `individual/sh600519.parquet` | 每只独立, 原始字段 | 单只股票回测 |
+| `by_year/2024.parquet` | 按年分区, 含 symbol | 全市场年度扫描 |
+| `merged_all.parquet` | 全市场合并大表 | 一次性读全部 |
+
+### 字段说明
+
+- `symbol`: sh600519 / sz000001 / bj000001
+- `date`: YYYY-MM-DD
+- `open/high/low/close`: 价格(元), 默认不复权
+- `vol`: 成交量(手)
+- `amount`: 成交额(元)
+- `inner_vol/outer_vol/neutral_vol`: 内盘/外盘/中性量 (可能 NaN)
+
+### 读取示例
+
+```python
+import pandas as pd, zipfile
+# 解压后
+df = pd.read_parquet('merged_all.parquet')
+print(df[df['symbol']=='sh600519'].tail())
+
+# 或直接从 zip 读
+import zipfile, io
+zf = zipfile.ZipFile('stock_data_all.zip')
+df = pd.read_parquet(io.BytesIO(zf.read('merged_all.parquet')))
+```
+
+⚠️ 北交所已跳过 (约359只, --with-bj 可强制包含)
+⚠️ 定时增量: 工作日 18:05 北京时间自动更新
+⚠️ 数据源: 通达信 MAC 通道 (pytdxdata)
+""",
             "draft": False, "prerelease": False
           })
 
           if not release:
-            print("create release failed, exit")
+            print("create release failed")
             sys.exit(1)
 
           base = release["upload_url"]
           print(f"release created: id={release['id']}")
 
-          if os.path.exists(zip_path) and os.path.getsize(zip_path) > 0:
-            print(f"uploading zip ({os.path.getsize(zip_path)} bytes)...")
-            asset = api("", "POST", upload={"base": base, "file": zip_path, "name": "stock_data_all.zip"})
-            if asset and "browser_download_url" in asset:
-              print("\n=== RELEASE PUBLISHED ===")
-              print(f"tag: {tag}")
-              print(f"download (no login): {asset['browser_download_url']}")
-              print(f"page: https://github.com/{repo}/releases/tag/{tag}")
-            else:
-              print(f"upload failed: {asset}")
+          uploads = [zip_path]
+          for f in uploads:
+            if os.path.exists(f) and os.path.getsize(f) > 0:
+              print(f"uploading {f} ({os.path.getsize(f):,} bytes)...")
+              asset = api("", "POST", upload={"base": base, "file": f, "name": os.path.basename(f)})
+              if asset and "browser_download_url" in asset:
+                print(f"\n=== RELEASE PUBLISHED ===")
+                print(f"tag: {tag}")
+                print(f"download (no login): {asset['browser_download_url']}")
+                print(f"page: https://github.com/{repo}/releases/tag/{tag}")
+              else:
+                print(f"upload failed: {asset}")
+
+          # 清理
+          shutil.rmtree(out_dir, ignore_errors=True)
