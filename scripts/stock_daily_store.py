@@ -135,6 +135,7 @@ def _ymd(date_s: str) -> int:
 
 async def _fetch_ticks_for_dates(td, symbol_norm, dates, amount_by_date,
                                  retries, timeout):
+    """为指定交易日**并发**取分笔。"""
     pending = [d for d in dates if d >= TICK_ARCHIVE_START]
     got = {}
     for attempt in range(max(1, retries)):
@@ -148,17 +149,21 @@ async def _fetch_ticks_for_dates(td, symbol_norm, dates, amount_by_date,
             fresh = None
         try:
             cur = fresh if fresh is not None else td
-            for ymd in list(pending):
-                try:
-                    rows = await fetch_ticks(cur, symbol_norm, ymd)
-                except Exception:
+            # 并发取所有 pending 天的 tick
+            tasks = [fetch_ticks(cur, symbol_norm, ymd) for ymd in pending]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            failed = []
+            for ymd, rows in zip(pending, results):
+                if isinstance(rows, Exception):
+                    failed.append(ymd)
                     continue
                 if rows:
                     got[ymd] = rows
-                    pending.remove(ymd)
                 elif amount_by_date.get(ymd, 0) <= 0:
                     got[ymd] = []
-                    pending.remove(ymd)
+                else:
+                    failed.append(ymd)
+            pending = failed
         finally:
             if fresh is not None:
                 await fresh.__aexit__(None, None, None)
