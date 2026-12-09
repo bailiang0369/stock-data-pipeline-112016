@@ -273,9 +273,12 @@ async def _process_one(symbol_norm, market, code, td,
 # ------------------------------------------------------------------ 股票池
 
 async def _universe_all():
+    """分别拉沪深两市代码表（get_universe("all")实测只返回深市）。"""
     out = []
     async with TdxData() as td:
-        lst = await td.get_universe("all")
+        lst_sh = await td.get_universe("sh")
+        lst_sz = await td.get_universe("sz")
+        lst = list(lst_sh) + list(lst_sz)
     for s in lst:
         c = getattr(s, "code", None)
         mk = getattr(s, "market", None)
