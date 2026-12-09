@@ -1,200 +1,138 @@
 name: Stock Data Pipeline
 
+name: Stock Data Pipeline
 'on':
   workflow_dispatch:
     inputs:
       codes:
-        description: '股票代码（逗号分隔，留空=全市场）'
+        description: 股票代码（逗号分隔，留空=全市场）
         required: false
         default: ''
       start_date:
-        description: '起始日期 YYYYMMDD'
+        description: 起始日期 YYYYMMDD
         required: false
         default: '20200101'
       end_date:
-        description: '结束日期 YYYYMMDD'
+        description: 结束日期 YYYYMMDD
         required: false
         default: '20261209'
       ticks:
         description: '分笔策略: all / auto / none'
         required: false
-        default: 'auto'
+        default: auto
       tick_days:
-        description: '取最近 N 天分笔'
+        description: 取最近 N 天分笔
         required: false
         default: '30'
       workers:
-        description: '并发进程数'
+        description: 并发进程数
         required: false
         default: '8'
       limit:
-        description: '只跑前 N 只股票（试跑，0=全量）'
+        description: 只跑前 N 只股票（试跑，0=全量）
         required: false
         default: '0'
       update:
-        description: '每日增量（从最后日期续到今天）true/false'
+        description: 每日增量（从最后日期续到今天）true/false
         required: false
         default: 'false'
-  # 每个工作日 18:05 UTC = 北京时间 次日 02:05 自动增量更新
   schedule:
-    - cron: '5 10 * * 1-5'
-
+  - cron: 5 10 * * 1-5
 jobs:
   download:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+    - name: Checkout
+      uses: actions/checkout@v4
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: pip
+    - name: Install deps
+      shell: bash
+      run: "python --version\npip install pytdxdata pandas pyarrow \\\n  --index-url\
+        \ https://pypi.org/simple/ --quiet\necho \"Dependencies ready.\"\n"
+    - name: Resolve inputs
+      id: inp
+      shell: bash
+      run: "if [ \"${{ github.event.inputs.update }}\" = \"true\" ]; then\n  echo\
+        \ \"mode=update\" >> \"$GITHUB_OUTPUT\"\nelse\n  echo \"mode=full\" >> \"\
+        $GITHUB_OUTPUT\"\nfi\necho \"codes=${{ github.event.inputs.codes }}\" >> \"\
+        $GITHUB_OUTPUT\"\necho \"start=${{ github.event.inputs.start_date }}\" >>\
+        \ \"$GITHUB_OUTPUT\"\necho \"end=${{ github.event.inputs.end_date }}\" >>\
+        \ \"$GITHUB_OUTPUT\"\necho \"ticks=${{ github.event.inputs.ticks }}\" >> \"\
+        $GITHUB_OUTPUT\"\necho \"tick_days=${{ github.event.inputs.tick_days }}\"\
+        \ >> \"$GITHUB_OUTPUT\"\necho \"workers=${{ github.event.inputs.workers }}\"\
+        \ >> \"$GITHUB_OUTPUT\"\necho \"limit=${{ github.event.inputs.limit }}\" >>\
+        \ \"$GITHUB_OUTPUT\"\n"
+    - name: Download (full mode)
+      if: steps.inp.outputs.mode == 'full'
+      shell: bash
+      run: "CODES=\"${{ steps.inp.outputs.codes }}\"\nSTART=\"${{ steps.inp.outputs.start\
+        \ }}\"\nEND=\"${{ steps.inp.outputs.end }}\"\nTICKS=\"${{ steps.inp.outputs.ticks\
+        \ }}\"\nTICK_DAYS=\"${{ steps.inp.outputs.tick_days }}\"\nWORKERS=\"${{ steps.inp.outputs.workers\
+        \ }}\"\nLIMIT=\"${{ steps.inp.outputs.limit }}\"\n\nif [ -n \"$CODES\" ];\
+        \ then\n  CODE_ARG=\"--codes $CODES\"\nelse\n  CODE_ARG=\"--universe all\"\
+        \nfi\n\nEXTRA=\"\"\n[ \"$LIMIT\" != \"0\" ] && EXTRA=\"--limit $LIMIT\"\n\n\
+        python scripts/stock_daily_store.py \\\n  $CODE_ARG \\\n  --start $START --end\
+        \ $END \\\n  --workers $WORKERS \\\n  --ticks $TICKS \\\n  --tick-days $TICK_DAYS\
+        \ \\\n  --outdir data \\\n  $EXTRA 2>&1 | tee run.log\necho \"exit_code=$?\"\
+        \n"
+    - name: Download (update mode)
+      if: steps.inp.outputs.mode == 'update'
+      shell: bash
+      run: "WORKERS=\"${{ steps.inp.outputs.workers }}\"\nTICK_DAYS=\"${{ steps.inp.outputs.tick_days\
+        \ }}\"\npython scripts/stock_daily_store.py \\\n  --universe all --update\
+        \ \\\n  --workers $WORKERS \\\n  --tick-days $TICK_DAYS \\\n  --outdir data\
+        \ 2>&1 | tee run.log\n"
+    - name: Summary + validation
+      if: always()
+      shell: python
+      run: "import glob, pandas as pd, os, json\n\nfiles = sorted(glob.glob(\"data/*.parquet\"\
+        ))\nif not files:\n  print(\"⚠️ 没有生成任何 parquet 文件\")\n  open(\"summary.csv\"\
+        ,\"w\").write(\"symbol,rows,start,end,latest_close,latest_vol\\n\")\nelse:\n\
+        \  rows = []\n  for p in files:\n    try:\n      df = pd.read_parquet(p)\n\
+        \      sym = os.path.basename(p).replace(\".parquet\",\"\")\n      last =\
+        \ df.iloc[-1]\n      rows.append({\n        \"symbol\": sym,\n        \"rows\"\
+        : len(df),\n        \"start\": str(df[\"date\"].min()),\n        \"end\":\
+        \ str(df[\"date\"].max()),\n        \"latest_close\": float(last[\"close\"\
+        ]),\n        \"latest_vol\": float(last[\"vol\"]),\n      })\n    except Exception\
+        \ as e:\n      rows.append({\"symbol\": os.path.basename(p), \"error\": str(e)})\n\
+        \n  s = pd.DataFrame(rows)\n  s.to_csv(\"summary.csv\", index=False)\n  print(s.to_string(index=False))\n\
+        \  print(f\"\\n共 {len(files)} 只股票, 总行数 {s['rows'].sum() if 'rows' in s.columns\
+        \ else 0}\")\n\n# 统计数据完整性\ninner_ok = outer_ok = tick_sum_ok = 0\ntotal =\
+        \ 0\nfor p in files[:min(200, len(files))]:\n  try:\n    df = pd.read_parquet(p)\n\
+        \    total += len(df)\n    if \"inner_vol\" in df.columns:\n      inner_ok\
+        \ += int(df[\"inner_vol\"].notna().sum())\n      outer_ok += int(df[\"outer_vol\"\
+        ].notna().sum())\n    if all(c in df.columns for c in [\"inner_vol\",\"outer_vol\"\
+        ,\"neutral_vol\",\"vol\"]):\n      df = df.dropna(subset=[\"vol\"])\n    \
+        \  if len(df) > 0:\n        df[\"tick_sum\"] = (df[\"inner_vol\"].fillna(0)+df[\"\
+        outer_vol\"].fillna(0)+df[\"neutral_vol\"].fillna(0))\n        ok = ((df[\"\
+        tick_sum\"] - df[\"vol\"]).abs() / df[\"vol\"] < 0.01) | (df[\"vol\"] == 0)\n\
+        \        tick_sum_ok += int(ok.sum())\n  except:\n    pass\n\nif total:\n\
+        \  print(f\"\\n数据质量 (样本 {min(200,len(files))} 只):\")\n  print(f\"  inner_vol\
+        \ 非空: {inner_ok}/{total} ({inner_ok/total*100:.1f}%)\")\n  print(f\"  outer_vol\
+        \ 非空: {outer_ok}/{total} ({outer_ok/total*100:.1f}%)\")\n  print(f\"  内外盘对拍偏差<1%:\
+        \ {tick_sum_ok}/{total} ({tick_sum_ok/total*100:.1f}%)\")\n"
+    - name: Upload parquet artifacts
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: stock-parquets-${{ github.run_number }}
+        path: data/**/*.parquet
+        retention-days: 30
+        if-no-files-found: warn
+    - name: Upload logs + summary
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: logs-summary-${{ github.run_number }}
+        path: 'run.log
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: 'pip'
+          summary.csv
 
-      - name: Install deps
-        shell: bash
-        run: |
-          python --version
-          pip install pytdxdata pandas pyarrow \
-            --index-url https://pypi.org/simple/ --quiet
-          echo "Dependencies ready."
-
-      - name: Resolve inputs
-        id: inp
-        shell: bash
-        run: |
-          if [ "${{ github.event.inputs.update }}" = "true" ]; then
-            echo "mode=update" >> "$GITHUB_OUTPUT"
-          else
-            echo "mode=full" >> "$GITHUB_OUTPUT"
-          fi
-          echo "codes=${{ github.event.inputs.codes }}" >> "$GITHUB_OUTPUT"
-          echo "start=${{ github.event.inputs.start_date }}" >> "$GITHUB_OUTPUT"
-          echo "end=${{ github.event.inputs.end_date }}" >> "$GITHUB_OUTPUT"
-          echo "ticks=${{ github.event.inputs.ticks }}" >> "$GITHUB_OUTPUT"
-          echo "tick_days=${{ github.event.inputs.tick_days }}" >> "$GITHUB_OUTPUT"
-          echo "workers=${{ github.event.inputs.workers }}" >> "$GITHUB_OUTPUT"
-          echo "limit=${{ github.event.inputs.limit }}" >> "$GITHUB_OUTPUT"
-
-      - name: Download (full mode)
-        if: steps.inp.outputs.mode == 'full'
-        shell: bash
-        run: |
-          CODES="${{ steps.inp.outputs.codes }}"
-          START="${{ steps.inp.outputs.start }}"
-          END="${{ steps.inp.outputs.end }}"
-          TICKS="${{ steps.inp.outputs.ticks }}"
-          TICK_DAYS="${{ steps.inp.outputs.tick_days }}"
-          WORKERS="${{ steps.inp.outputs.workers }}"
-          LIMIT="${{ steps.inp.outputs.limit }}"
-
-          if [ -n "$CODES" ]; then
-            CODE_ARG="--codes $CODES"
-          else
-            CODE_ARG="--universe all"
-          fi
-
-          EXTRA=""
-          [ "$LIMIT" != "0" ] && EXTRA="--limit $LIMIT"
-
-          python stock_daily_store.py \
-            $CODE_ARG \
-            --start $START --end $END \
-            --workers $WORKERS \
-            --ticks $TICKS \
-            --tick-days $TICK_DAYS \
-            --outdir data \
-            $EXTRA 2>&1 | tee run.log
-          echo "exit_code=$?"
-
-      - name: Download (update mode)
-        if: steps.inp.outputs.mode == 'update'
-        shell: bash
-        run: |
-          WORKERS="${{ steps.inp.outputs.workers }}"
-          TICK_DAYS="${{ steps.inp.outputs.tick_days }}"
-          python stock_daily_store.py \
-            --universe all --update \
-            --workers $WORKERS \
-            --tick-days $TICK_DAYS \
-            --outdir data 2>&1 | tee run.log
-
-      - name: Summary + validation
-        if: always()
-        shell: python
-        run: |
-          import glob, pandas as pd, os, json
-
-          files = sorted(glob.glob("data/*.parquet"))
-          if not files:
-            print("⚠️ 没有生成任何 parquet 文件")
-            open("summary.csv","w").write("symbol,rows,start,end,latest_close,latest_vol\n")
-          else:
-            rows = []
-            for p in files:
-              try:
-                df = pd.read_parquet(p)
-                sym = os.path.basename(p).replace(".parquet","")
-                last = df.iloc[-1]
-                rows.append({
-                  "symbol": sym,
-                  "rows": len(df),
-                  "start": str(df["date"].min()),
-                  "end": str(df["date"].max()),
-                  "latest_close": float(last["close"]),
-                  "latest_vol": float(last["vol"]),
-                })
-              except Exception as e:
-                rows.append({"symbol": os.path.basename(p), "error": str(e)})
-
-            s = pd.DataFrame(rows)
-            s.to_csv("summary.csv", index=False)
-            print(s.to_string(index=False))
-            print(f"\n共 {len(files)} 只股票, 总行数 {s['rows'].sum() if 'rows' in s.columns else 0}")
-
-          # 统计数据完整性
-          inner_ok = outer_ok = tick_sum_ok = 0
-          total = 0
-          for p in files[:min(200, len(files))]:
-            try:
-              df = pd.read_parquet(p)
-              total += len(df)
-              if "inner_vol" in df.columns:
-                inner_ok += int(df["inner_vol"].notna().sum())
-                outer_ok += int(df["outer_vol"].notna().sum())
-              if all(c in df.columns for c in ["inner_vol","outer_vol","neutral_vol","vol"]):
-                df = df.dropna(subset=["vol"])
-                if len(df) > 0:
-                  df["tick_sum"] = (df["inner_vol"].fillna(0)+df["outer_vol"].fillna(0)+df["neutral_vol"].fillna(0))
-                  ok = ((df["tick_sum"] - df["vol"]).abs() / df["vol"] < 0.01) | (df["vol"] == 0)
-                  tick_sum_ok += int(ok.sum())
-            except:
-              pass
-
-          if total:
-            print(f"\n数据质量 (样本 {min(200,len(files))} 只):")
-            print(f"  inner_vol 非空: {inner_ok}/{total} ({inner_ok/total*100:.1f}%)")
-            print(f"  outer_vol 非空: {outer_ok}/{total} ({outer_ok/total*100:.1f}%)")
-            print(f"  内外盘对拍偏差<1%: {tick_sum_ok}/{total} ({tick_sum_ok/total*100:.1f}%)")
-
-      - name: Upload parquet artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: stock-parquets-${{ github.run_number }}
-          path: data/**/*.parquet
-          retention-days: 30
-          if-no-files-found: warn
-
-      - name: Upload logs + summary
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: logs-summary-${{ github.run_number }}
-          path: |
-            run.log
-            summary.csv
-          retention-days: 90
-          if-no-files-found: ignore
+          '
+        retention-days: 90
+        if-no-files-found: ignore
